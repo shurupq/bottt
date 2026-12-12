@@ -282,3 +282,16 @@ async def show_next_matches(message: types.Message):
             f"📍 {location}\n"
         )
 
+    await message.answer("\n".join(response_lines), parse_mode="HTML")
+
+
+async def main():
+    db.init_db()
+    setup_scheduler()
+    scheduler.start()
+    print("Бот полностью готов к работе!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
