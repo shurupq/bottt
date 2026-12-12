@@ -1,6 +1,6 @@
 import asyncio
+import math
 import os
-TOKEN = os.getenv("BOT_TOKEN")
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -14,6 +14,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import database as db
 from schedule import MATCHES_2026_2027
 
+TOKEN = os.getenv("BOT_TOKEN")
 TZ = ZoneInfo("Asia/Novosibirsk")
 
 bot = Bot(token=TOKEN)
@@ -30,7 +31,7 @@ class PushupState(StatesGroup):
 main_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="💪 Аджухманя"), KeyboardButton(text="📊 Статистика")],
-        [KeyboardButton(text="🏀 Ближайшие 3 игры")]
+        [KeyboardButton(text="📈 Прогрессия"), KeyboardButton(text="🏀 Ближайшие 3 игры")]
     ],
     resize_keyboard=True
 )
@@ -53,6 +54,21 @@ async def send_pushup_reminder():
             await bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
         except Exception as e:
             print(f"Ошибка отправки напоминания {user_id}: {e}")
+
+
+# --- Вечерняя проверка в 23:59 НСК ---
+async def send_late_night_shame():
+    users = db.get_all_users()
+    for user_id in users:
+        try:
+            today_total = db.get_user_today_total(user_id)
+            if today_total <= 10:
+                await bot.send_message(
+                    chat_id=user_id,
+                    text="Боже девочка, упал отжался (санек ето для тебя ток)"
+                )
+        except Exception as e:
+            print(f"Ошибка вечерней проверки {user_id}: {e}")
 
 
 # --- Напоминание о матче за 15 минут ---
@@ -81,7 +97,15 @@ def setup_scheduler():
         minute=0
     )
 
-    # 2. Напоминания о матчах БК Новосибирск за 15 минут
+    # 2. Ежедневная проверка в 23:59 НСК (если <= 10 отжиманий)
+    scheduler.add_job(
+        send_late_night_shame,
+        trigger="cron",
+        hour=23,
+        minute=59
+    )
+
+    # 3. Напоминания о матчах БК Новосибирск за 15 минут
     now = datetime.now(TZ)
     scheduled_count = 0
     for date_str, teams, location, is_tbd in MATCHES_2026_2027:
@@ -97,7 +121,7 @@ def setup_scheduler():
             )
             scheduled_count += 1
 
-    print(f"Запланировано матчей: {scheduled_count} | Ежедневный будильник на 19:00 НСК активен.")
+    print(f"Запланировано матчей: {scheduled_count} | Будильники 19:00 и 23:59 НСК активны.")
 
 
 # --- Команда /start ---
@@ -146,6 +170,65 @@ async def process_pushups_count(message: types.Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=main_kb
     )
+
+
+# --- Нажатие кнопки "Прогрессия" ---
+@dp.message(F.text == "📈 Прогрессия")
+async def show_progression(message: types.Message):
+    db.register_user(message.from_user.id, message.from_user.first_name)
+    data = db.get_user_progression_data(message.from_user.id)
+    past_days = data["past_days"]
+    today_done = data["today_done"]
+
+    # Если истории еще нет — задаем безопасную стартовую базу
+    if not past_days:
+        target = 30
+        phase = "Стартовая адаптация (нет истории за прошлые дни)"
+        avg_daily = 0
+    else:
+        # Считаем средний объем за активные дни (Acute Workload)
+        totals = [int(row[1]) for row in past_days]
+        avg_daily = sum(totals) / len(totals)
+
+        # Проверяем, сколько дней подряд пользователь тренировался без перерыва
+        today_date = datetime.now(TZ).date()
+        streak = 0
+        for idx, (day_val, _) in enumerate(past_days):
+            expected_day = today_date - timedelta(days=idx + 1)
+            if day_val == expected_day:
+                streak += 1
+            else:
+                break
+
+        # Если 6+ дней подряд без отдыха — назначаем разгрузочный день (Делоад 65% для суперкомпенсации)
+        if streak >= 6:
+            target = max(15, math.ceil(avg_daily * 0.65))
+            phase = f"Разгрузочный день (Делоад) — {streak} дн. подряд без отдыха"
+        else:
+            # Правило прогрессивной перегрузки (+8% к среднему дневному объему за последние 2 недели)
+            target = max(15, math.ceil(avg_daily * 1.08))
+            phase = "Прогрессивная перегрузка (+8% к среднему объему)"
+
+    # Разбиваем цель на 3–4 рабочих подхода для удобства выполнения
+    sets_count = 3 if target <= 45 else 4
+    per_set = math.ceil(target / sets_count)
+    remaining = max(0, target - today_done)
+
+    status_line = (
+        f"🔥 <b>Дневная норма выполнена!</b> (Сделано: {today_done} из {target})"
+        if remaining == 0
+        else f"⏳ Осталось добить сегодня: <b>{remaining}</b> (сделано: {today_done})"
+    )
+
+    msg = (
+        f"📈 <b>План прогрессии на сегодня ({message.from_user.first_name}):</b>\n\n"
+        f"🎯 Цель на день: <b>{target} отжиманий</b>\n"
+        f"🔄 Рекомендуемая разбивка: <b>{sets_count} подхода по ~{per_set} повт.</b> (отдых 1.5–2 мин)\n"
+        f"⚙️ Фаза цикла: <i>{phase}</i>\n"
+        f"📊 Твой средний объем за 14 дн.: <b>{round(avg_daily, 1)}</b> в день\n\n"
+        f"{status_line}"
+    )
+    await message.answer(msg, parse_mode="HTML")
 
 
 # --- Нажатие кнопки "Статистика" ---
@@ -199,16 +282,3 @@ async def show_next_matches(message: types.Message):
             f"📍 {location}\n"
         )
 
-    await message.answer("\n".join(response_lines), parse_mode="HTML")
-
-
-async def main():
-    db.init_db()
-    setup_scheduler()
-    scheduler.start()
-    print("Бот полностью готов к работе!")
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
