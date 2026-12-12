@@ -68,6 +68,51 @@ def add_pushups(user_id: int, count: int):
         cursor.close()
         conn.commit()
 
+def get_user_today_total(user_id: int) -> int:
+    now = datetime.now(TZ).replace(tzinfo=None)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT COALESCE(SUM(count), 0)
+            FROM pushups
+            WHERE user_id = %s AND created_at >= %s
+        """, (user_id, today_start))
+        total = cursor.fetchone()[0]
+        cursor.close()
+        return int(total)
+
+def get_user_progression_data(user_id: int) -> dict:
+    now = datetime.now(TZ).replace(tzinfo=None)
+    two_weeks_ago = now - timedelta(days=14)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        # Суммируем отжимания по каждому дню за последние 14 дней (не считая сегодня)
+        cursor.execute("""
+            SELECT DATE(created_at) as day, SUM(count) as daily_total
+            FROM pushups
+            WHERE user_id = %s AND created_at >= %s AND created_at < %s
+            GROUP BY DATE(created_at)
+            ORDER BY day DESC
+        """, (user_id, two_weeks_ago, today_start))
+        past_days = cursor.fetchall()
+
+        # Сколько уже сделано сегодня
+        cursor.execute("""
+            SELECT COALESCE(SUM(count), 0)
+            FROM pushups
+            WHERE user_id = %s AND created_at >= %s
+        """, (user_id, today_start))
+        today_done = int(cursor.fetchone()[0])
+        cursor.close()
+
+    return {
+        "past_days": past_days,  # список кортежей (дата, сумма_за_день)
+        "today_done": today_done
+    }
+
 def get_stats() -> dict:
     now = datetime.now(TZ).replace(tzinfo=None)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
