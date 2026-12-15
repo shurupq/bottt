@@ -22,16 +22,27 @@ dp = Dispatcher()
 scheduler = AsyncIOScheduler(timezone=TZ)
 
 
-# --- Состояния для ввода отжиманий ---
-class PushupState(StatesGroup):
-    waiting_for_count = State()
+# --- Состояния для ввода тренировок ---
+class WorkoutState(StatesGroup):
+    waiting_for_pushups = State()
+    waiting_for_abs = State()
+    waiting_for_biceps = State()
 
 
 # --- Клавиатуры ---
 main_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="💪 Аджухманя"), KeyboardButton(text="📊 Статистика")],
-        [KeyboardButton(text="📈 Прогрессия"), KeyboardButton(text="🏀 Ближайшие 3 игры")]
+        [KeyboardButton(text="📈 Прогрессия"), KeyboardButton(text="🏀 Ближайшие 3 игры")],
+        [KeyboardButton(text="➕ Ещо")]
+    ],
+    resize_keyboard=True
+)
+
+extra_kb = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🍫 Пресс"), KeyboardButton(text="💪 Бицекс")],
+        [KeyboardButton(text="🔔 Уведомления"), KeyboardButton(text="⬅️ Назад")]
     ],
     resize_keyboard=True
 )
@@ -54,6 +65,20 @@ async def send_pushup_reminder():
             await bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
         except Exception as e:
             print(f"Ошибка отправки напоминания {user_id}: {e}")
+
+
+# --- Напоминание о прессе и бицепсе в 20:30 НСК ---
+async def send_extra_workout_reminder():
+    users = db.get_extra_notify_users()
+    text = (
+        "🔥 <b>20:30 по Новосибирску — время дополнительной тренировки!</b>\n\n"
+        "Пора сделать скручивания на пресс и подходы с гантелью на бицепс. Запиши результат через меню <b>«➕ Ещо»</b>."
+    )
+    for user_id in users:
+        try:
+            await bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
+        except Exception as e:
+            print(f"Ошибка отправки доп. напоминания {user_id}: {e}")
 
 
 # --- Вечерняя проверка в 23:59 НСК ---
@@ -89,23 +114,10 @@ async def send_match_reminder(teams: str, location: str, match_time_str: str):
 
 # --- Настройка всех таймеров ---
 def setup_scheduler():
-    # 1. Ежедневное напоминание об отжиманиях в 19:00 НСК
-    scheduler.add_job(
-        send_pushup_reminder,
-        trigger="cron",
-        hour=19,
-        minute=0
-    )
+    scheduler.add_job(send_pushup_reminder, trigger="cron", hour=19, minute=0)
+    scheduler.add_job(send_extra_workout_reminder, trigger="cron", hour=20, minute=30)
+    scheduler.add_job(send_late_night_shame, trigger="cron", hour=23, minute=59)
 
-    # 2. Ежедневная проверка в 23:59 НСК (если <= 10 отжиманий)
-    scheduler.add_job(
-        send_late_night_shame,
-        trigger="cron",
-        hour=23,
-        minute=59
-    )
-
-    # 3. Напоминания о матчах БК Новосибирск за 15 минут
     now = datetime.now(TZ)
     scheduled_count = 0
     for date_str, teams, location, is_tbd in MATCHES_2026_2027:
@@ -121,7 +133,7 @@ def setup_scheduler():
             )
             scheduled_count += 1
 
-    print(f"Запланировано матчей: {scheduled_count} | Будильники 19:00 и 23:59 НСК активны.")
+    print(f"Запланировано матчей: {scheduled_count} | Будильники 19:00, 20:30 и 23:59 НСК активны.")
 
 
 # --- Команда /start ---
@@ -136,26 +148,55 @@ async def cmd_start(message: types.Message, state: FSMContext):
     )
 
 
-# --- Нажатие кнопки "Аджухманя" ---
+# --- Навигация: Меню "Ещо" и "Назад" ---
+@dp.message(F.text == "➕ Ещо")
+async def open_extra_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    db.register_user(message.from_user.id, message.from_user.first_name)
+    await message.answer("Дополнительные тренировки и настройки:", reply_markup=extra_kb)
+
+
+@dp.message(F.text == "⬅️ Назад")
+async def back_to_main(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Главное меню:", reply_markup=main_kb)
+
+
+# --- Переключение уведомлений в 20:30 ---
+@dp.message(F.text == "🔔 Уведомления")
+async def toggle_notifications_handler(message: types.Message):
+    db.register_user(message.from_user.id, message.from_user.first_name)
+    is_enabled = db.toggle_extra_notifications(message.from_user.id)
+    if is_enabled:
+        await message.answer(
+            "✅ <b>Дополнительные уведомления ВКЛЮЧЕНЫ!</b>\n"
+            "Теперь каждый день в 20:30 я буду напоминать про пресс и бицепс, а твои результаты по ним отобразятся в общей статистике.",
+            parse_mode="HTML",
+            reply_markup=extra_kb
+        )
+    else:
+        await message.answer(
+            "🔕 <b>Дополнительные уведомления ВЫКЛЮЧЕНЫ.</b>\n"
+            "Напоминания в 20:30 отключены, а пресс и бицепс скрыты из общей статистики.",
+            parse_mode="HTML",
+            reply_markup=extra_kb
+        )
+
+
+# --- Отмена любого ввода ---
+@dp.message(F.text == "❌ Отмена")
+async def cancel_input(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Запись отменена.", reply_markup=main_kb)
+# --- Ввод: Отжимания ("Аджухманя") ---
 @dp.message(F.text == "💪 Аджухманя")
 async def start_pushups(message: types.Message, state: FSMContext):
     db.register_user(message.from_user.id, message.from_user.first_name)
-    await state.set_state(PushupState.waiting_for_count)
-    await message.answer(
-        "Сколько отжиманий сделал? Введи просто число:",
-        reply_markup=cancel_kb
-    )
+    await state.set_state(WorkoutState.waiting_for_pushups)
+    await message.answer("Сколько отжиманий сделал? Введи просто число:", reply_markup=cancel_kb)
 
 
-# --- Отмена ввода ---
-@dp.message(PushupState.waiting_for_count, F.text == "❌ Отмена")
-async def cancel_pushups(message: types.Message, state: FSMContext):
-    await state.clear()
-    await message.answer("Запись отменена.", reply_markup=main_kb)
-
-
-# --- Получение числа отжиманий ---
-@dp.message(PushupState.waiting_for_count)
+@dp.message(WorkoutState.waiting_for_pushups)
 async def process_pushups_count(message: types.Message, state: FSMContext):
     text = message.text.strip()
     if not text.isdigit() or int(text) <= 0 or int(text) > 2000:
@@ -172,6 +213,70 @@ async def process_pushups_count(message: types.Message, state: FSMContext):
     )
 
 
+# --- Ввод: Пресс ---
+@dp.message(F.text == "🍫 Пресс")
+async def start_abs(message: types.Message, state: FSMContext):
+    db.register_user(message.from_user.id, message.from_user.first_name)
+    await state.set_state(WorkoutState.waiting_for_abs)
+    await message.answer("Сколько скручиваний на пресс сделал? Введи просто число:", reply_markup=cancel_kb)
+
+
+@dp.message(WorkoutState.waiting_for_abs)
+async def process_abs_count(message: types.Message, state: FSMContext):
+    text = message.text.strip()
+    if not text.isdigit() or int(text) <= 0 or int(text) > 3000:
+        await message.answer("Пожалуйста, введи нормальное положительное число (например: 50):")
+        return
+
+    count = int(text)
+    db.add_abs(message.from_user.id, count)
+    await state.clear()
+    await message.answer(
+        f"✅ Записал <b>{count}</b> скручиваний на пресс!",
+        parse_mode="HTML",
+        reply_markup=extra_kb
+    )
+
+
+# --- Ввод: Бицепс ("Бицекс") ---
+@dp.message(F.text == "💪 Бицекс")
+async def start_biceps(message: types.Message, state: FSMContext):
+    db.register_user(message.from_user.id, message.from_user.first_name)
+    await state.set_state(WorkoutState.waiting_for_biceps)
+    await message.answer(
+        "Введи через пробел <b>вес гантели</b> (в кг) и <b>количество повторений</b>.\n"
+        "Например: <code>12.5 10</code> или <code>10 15</code>",
+        parse_mode="HTML",
+        reply_markup=cancel_kb
+    )
+
+
+@dp.message(WorkoutState.waiting_for_biceps)
+async def process_biceps_input(message: types.Message, state: FSMContext):
+    parts = message.text.strip().replace(",", ".").split()
+    if len(parts) != 2:
+        await message.answer("Нужно ввести ровно два числа через пробел (например: <code>12.5 10</code>):", parse_mode="HTML")
+        return
+
+    try:
+        weight = round(float(parts[0]), 2)
+        reps = int(parts[1])
+        if weight <= 0 or weight > 200 or reps <= 0 or reps > 1000:
+            raise ValueError
+    except ValueError:
+        await message.answer("Некорректные числа. Введи вес и повторения через пробел (например: <code>12.5 10</code>):", parse_mode="HTML")
+        return
+
+    db.add_biceps(message.from_user.id, weight, reps)
+    await state.clear()
+    w_str = f"{weight:g}"
+    await message.answer(
+        f"✅ Записал бицепс: <b>{w_str}кг {reps}р</b>!",
+        parse_mode="HTML",
+        reply_markup=extra_kb
+    )
+
+
 # --- Нажатие кнопки "Прогрессия" ---
 @dp.message(F.text == "📈 Прогрессия")
 async def show_progression(message: types.Message):
@@ -180,17 +285,14 @@ async def show_progression(message: types.Message):
     past_days = data["past_days"]
     today_done = data["today_done"]
 
-    # Если истории еще нет — задаем безопасную стартовую базу
     if not past_days:
         target = 30
         phase = "Стартовая адаптация (нет истории за прошлые дни)"
         avg_daily = 0
     else:
-        # Считаем средний объем за активные дни (Acute Workload)
         totals = [int(row[1]) for row in past_days]
         avg_daily = sum(totals) / len(totals)
 
-        # Проверяем, сколько дней подряд пользователь тренировался без перерыва
         today_date = datetime.now(TZ).date()
         streak = 0
         for idx, (day_val, _) in enumerate(past_days):
@@ -200,16 +302,13 @@ async def show_progression(message: types.Message):
             else:
                 break
 
-        # Если 6+ дней подряд без отдыха — назначаем разгрузочный день (Делоад 65% для суперкомпенсации)
         if streak >= 6:
             target = max(15, math.ceil(avg_daily * 0.65))
             phase = f"Разгрузочный день (Делоад) — {streak} дн. подряд без отдыха"
         else:
-            # Правило прогрессивной перегрузки (+8% к среднему дневному объему за последние 2 недели)
             target = max(15, math.ceil(avg_daily * 1.08))
             phase = "Прогрессивная перегрузка (+8% к среднему объему)"
 
-    # Разбиваем цель на 3–4 рабочих подхода для удобства выполнения
     sets_count = 3 if target <= 45 else 4
     per_set = math.ceil(target / sets_count)
     remaining = max(0, target - today_done)
@@ -237,17 +336,33 @@ async def show_stats(message: types.Message):
     db.register_user(message.from_user.id, message.from_user.first_name)
     stats = db.get_stats()
 
+    def format_biceps(biceps_rows: list) -> str:
+        if not biceps_rows:
+            return "0"
+        parts = []
+        for weight, total_reps in biceps_rows:
+            w_clean = f"{float(weight):g}"
+            parts.append(f"{w_clean}кг {int(total_reps)}р")
+        return ", ".join(parts)
+
     def format_block(title: str, rows: list) -> str:
         lines = [f"<b>{title}:</b>"]
         if not rows:
             lines.append("  Пока нет данных")
         else:
-            for name, total in rows:
-                lines.append(f"  • {name}: <b>{total}</b>")
+            for item in rows:
+                name = item["name"]
+                p_cnt = item["pushups"]
+                if item["extra_enabled"]:
+                    a_cnt = item["abs"]
+                    b_str = format_biceps(item["biceps"])
+                    lines.append(f"  • {name}: О: <b>{p_cnt}</b>, П: <b>{a_cnt}</b>, Б: <b>{b_str}</b>")
+                else:
+                    lines.append(f"  • {name}: О: <b>{p_cnt}</b>")
         return "\n".join(lines)
 
     msg = (
-        "📊 <b>Общая статистика анжуманя:</b>\n\n"
+        "📊 <b>Общая статистика:</b>\n\n"
         f"{format_block('Сегодня', stats['today'])}\n\n"
         f"{format_block('За последние 7 дней', stats['week'])}\n\n"
         f"{format_block('За последние 30 дней', stats['month'])}\n\n"
